@@ -1,7 +1,11 @@
-```python
 import os
+import random
 import sqlite3
 import logging
+import threading
+import urllib.parse
+import urllib.request
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from typing import Optional
 from datetime import datetime
 
@@ -43,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 
 # =====================================================================
-# 2. قاعدة البيانات الدائمة (الكتب + المدرسين + الطلاب + الأخطاء + الواجبات)
+# 2. قاعدة البيانات الدائمة (الكتب + المدرسين + الطلاب + مستوياتهم + الأخطاء)
 # =====================================================================
 def init_db():
     conn = sqlite3.connect("alkinani_academy.db")
@@ -83,9 +87,15 @@ def init_db():
             user_id INTEGER PRIMARY KEY,
             full_name TEXT NOT NULL,
             points INTEGER DEFAULT 0,
-            quizzes_taken INTEGER DEFAULT 0
+            quizzes_taken INTEGER DEFAULT 0,
+            study_level TEXT DEFAULT 'متوسط'
         )
     """)
+
+    try:
+        cursor.execute("ALTER TABLE students ADD COLUMN study_level TEXT DEFAULT 'متوسط'")
+    except Exception:
+        pass
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS exam_records (
@@ -285,8 +295,8 @@ def register_or_add_points(user_id: int, full_name: str, points_to_add: int = 0)
     inc_quiz = 1 if points_to_add >= 20 else 0
     cursor.execute(
         """
-        INSERT INTO students (user_id, full_name, points, quizzes_taken)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO students (user_id, full_name, points, quizzes_taken, study_level)
+        VALUES (?, ?, ?, ?, 'متوسط')
         ON CONFLICT(user_id) DO UPDATE SET
             full_name=excluded.full_name,
             points=students.points + excluded.points,
@@ -298,14 +308,40 @@ def register_or_add_points(user_id: int, full_name: str, points_to_add: int = 0)
     conn.close()
 
 
+def set_student_level(user_id: int, full_name: str, level: str):
+    conn = sqlite3.connect("alkinani_academy.db")
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO students (user_id, full_name, points, quizzes_taken, study_level)
+        VALUES (?, ?, 0, 0, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            full_name=excluded.full_name,
+            study_level=excluded.study_level
+        """,
+        (user_id, full_name, level),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_student_level(user_id: int) -> str:
+    conn = sqlite3.connect("alkinani_academy.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT study_level FROM students WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if (row and row[0]) else "متوسط"
+
+
 def get_student_rank_info(user_id: int) -> dict:
     conn = sqlite3.connect("alkinani_academy.db")
     cursor = conn.cursor()
-    cursor.execute("SELECT full_name, points, quizzes_taken FROM students WHERE user_id = ?", (user_id,))
+    cursor.execute("SELECT full_name, points, quizzes_taken, study_level FROM students WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
     conn.close()
     if not row:
-        return {"name": "طالب مجتهد", "points": 0, "quizzes": 0, "rank": "مبتدئ طموح 🌱"}
+        return {"name": "طالب مجتهد", "points": 0, "quizzes": 0, "rank": "مبتدئ طموح 🌱", "level": "متوسط"}
     pts = row[1]
     if pts >= 300:
         rank = "عالم المستقبل الأسطوري 👑"
@@ -317,7 +353,13 @@ def get_student_rank_info(user_id: int) -> dict:
         rank = "مجتهد نشيط 📚"
     else:
         rank = "مبتدئ طموح 🌱"
-    return {"name": row[0], "points": pts, "quizzes": row[2], "rank": rank}
+    return {
+        "name": row[0],
+        "points": pts,
+        "quizzes": row[2],
+        "rank": rank,
+        "level": row[3] or "متوسط",
+    }
 
 
 def get_leaderboard(limit: int = 10):
@@ -430,7 +472,7 @@ def get_system_stats() -> dict:
 
 
 # =====================================================================
-# 3. محرك توليد أوراق PDF الرسمية وشهادات التقدير باللغة العربية
+# 3. محرك توليد أوراق PDF الرسمية والبصمات الصوتية الحقيقية MP3
 # =====================================================================
 def reshape_arabic(text: str) -> str:
     if not text:
@@ -453,6 +495,23 @@ def get_arabic_font() -> str:
             except Exception:
                 continue
     return "Helvetica"
+
+
+def text_to_arabic_voice_mp3(text: str, output_mp3: str) -> bool:
+    clean_text = text.replace("*", "").replace("#", "").replace("-", " ").strip()
+    chunks = [clean_text[i : i + 180] for i in range(0, min(len(clean_text), 1800), 180)]
+    try:
+        with open(output_mp3, "wb") as out_f:
+            for chunk in chunks:
+                encoded = urllib.parse.quote(chunk)
+                url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={encoded}&tl=ar&client=tw-ob"
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    out_f.write(resp.read())
+        return os.path.exists(output_mp3) and os.path.getsize(output_mp3) > 500
+    except Exception as e:
+        logger.error(f"خطأ في توليد الصوت: {e}")
+        return False
 
 
 def create_exam_pdf(
@@ -587,12 +646,47 @@ def create_certificate_pdf(output_path: str, student_name: str, subject: str, st
 
 
 # =====================================================================
-# 4. محرك الذكاء الاصطناعي لصياغة الأسئلة والمخططات والتحشيش العراقي
+# 4. محرك الذكاء الاصطناعي (مخصص لكل طالب: شرح عراقي متغير + أسئلة فريدة)
 # =====================================================================
+def get_student_persona_rules(student_name: str, student_level: str) -> str:
+    seed_code = random.randint(1000, 9999)
+    level_guides = {
+        "مبتدئ": (
+            f"الطالب ({student_name}) مستواه الدراسي (مبتدئ / يحتاج تبسيط من الصفر). "
+            "اشرح له باللهجة العراقية الدافئة والمشجعة جداً خطوة بخطوة، واستخدم تشبيهات بسيطة جداً من حياتنا اليومية بالعراق، "
+            "وابتعد عن التعقيد، واجعل الأسئلة متدرجة من السهل للمتوسط حتى تقوي ثقته بنفسه."
+        ),
+        "متوسط": (
+            f"الطالب ({student_name}) مستواه الدراسي (متوسط / يريد زبدة الامتحان). "
+            "اشرح له باللهجة العراقية الواضحة والمباشرة مع التركيز على التعاريف والتعاليل الوزارية والقوانين، "
+            "واجعل الأسئلة متوازنة بين السهل والمتوسط والوزاري المتكرر."
+        ),
+        "متفوق": (
+            f"الطالب ({student_name}) مستواه الدراسي (متفوق / يبحث عن الدرجة الكاملة 100 والأسئلة الفكرية). "
+            "اشرح له باللهجة العراقية العميقة والاحترافية، ونبّهه على الأفكار الخفية والفخاخ الوزارية وربط المواضيع، "
+            "واجعل أسئلته تحتوي على أسئلة استنتاجية وفكرية عالية المستوى تميّزه عن البقية."
+        ),
+    }
+    base_rule = level_guides.get(student_level, level_guides["متوسط"])
+    return (
+        f"{base_rule}\n"
+        f"**تنويع بصمة الطالب (رقم التنوع {seed_code}):** يجب أن تكون صياغة الشرح، الأمثلة الواقعية العراقية، "
+        f"وترتيب وصياغة الأسئلة مختلفة وفريدة تماماً لهذا الطالب ({student_name}) عن أي طالب آخر يسأل نفس السؤال!"
+    )
+
+
 def generate_exam_content(
-    stage: str, subject: str, book_text: str, user_request: str, exam_mode: str, model_letter: str
+    stage: str,
+    subject: str,
+    book_text: str,
+    user_request: str,
+    exam_mode: str,
+    model_letter: str,
+    student_name: str = "طالب",
+    student_level: str = "متوسط",
 ) -> str:
     context_slice = book_text[:135000]
+    persona = get_student_persona_rules(student_name, student_level)
     mode_instructions = {
         "monthly": "صغ أسئلة امتحان شهري (من 100 درجة، 4 أسئلة مركزة) تغطي الفصل أو الفصول المحددة بدقة.",
         "midyear": "صغ أسئلة امتحان نصف السنة شاملة ومتوازنة (5 أسئلة مع ترك سؤال) ملتزماً بالفصول المطلوبة فقط.",
@@ -604,13 +698,14 @@ def generate_exam_content(
 
     prompt = f"""
     أنت أستاذ خبير في المناهج الدراسية العراقية لمادة ({subject}) للصف ({stage}).
+    {persona}
     المطلوب إعداد: **{model_letter}** — ({selected_instruction})
     تفاصيل طلب المستخدم: "{user_request}"
 
     تعليمات صارمة جداً:
-    1. **تحديد الفصول واستبعاد المحذوف:** اقرأ طلب المستخدم بعناية فائقة؛ إذا حدد الطالب أو المدرس فصولاً معينة (مثلاً: "من الفصل الأول إلى الخامس" أو "6 فصول فقط" أو "حذف الفصل السابع" أو "بدون الفصل السادس")، فيجب **الالتزام الحصري بالفصول المطلوبة فقط واستبعاد أي سؤال من الفصول المحذوفة أو غير المطلوبة نهائياً**.
+    1. **تحديد الفصول واستبعاد المحذوف:** اقرأ طلب المستخدم بعناية فائقة؛ إذا حدد فصولاً معينة (مثلاً: "من الفصل الأول إلى الخامس" أو "حذف الفصل السابع")، فيجب **الالتزام الحصري بالفصول المطلوبة فقط واستبعاد الفصول المحذوفة نهائياً**.
     2. اعتمد حصراً على المعلومات الموجودة في نص الكتاب المرفق أدناه.
-    3. يجب أن تكون أسئلة ({model_letter}) مختلفة في الصياغة والأمثلة عن بقية النماذج لضمان عدم الغش في القاعة الامتحانية.
+    3. يجب أن تكون أسئلة ({model_letter}) مختلفة في الصياغة والأرقام والأمثلة عن أي نموذج آخر أو طالب آخر لضمان التفرد التام.
     4. اكتب الأسئلة بتنسيق واضح ومرتب بدون رموز ماركداون معقدة (مثل ** أو ###) لكي تُطبع بنظافة داخل ملف PDF.
     5. في نهاية الأسئلة، اكتب عنواناً واضحاً: "الأجوبة النموذجية ({model_letter})" وأدرج الحلول المختصرة.
 
@@ -630,7 +725,6 @@ def generate_exam_content(
 
 
 def generate_mindmap_and_diagrams(stage: str, subject: str, book_text: str, topic: str) -> str:
-    """يحول المادة إلى مخططات شجرية وخرائط ذهنية ورسومات توضيحية نصية مرتبة"""
     context_slice = book_text[:125000]
     prompt = f"""
     أنت مصمم خرائط ذهنية ومخططات تعليمية محترف لمادة ({subject}) للصف ({stage}).
@@ -655,17 +749,33 @@ def generate_mindmap_and_diagrams(stage: str, subject: str, book_text: str, topi
         return "تعذر رسم المخطط الذهني حالياً."
 
 
-def generate_iraqi_tahshish_explanation(stage: str, subject: str, book_text: str, topic: str) -> str:
-    """يشرح المادة باللهجة العراقية التحشيشية مع رسومات وتصورات واقعية من حياتنا اليومية"""
+def generate_iraqi_tahshish_explanation(
+    stage: str, subject: str, book_text: str, topic: str, student_name: str = "طالب", student_level: str = "متوسط"
+) -> str:
     context_slice = book_text[:125000]
+    persona = get_student_persona_rules(student_name, student_level)
+    iraqi_settings = random.sample(
+        [
+            "ازدحام الكوسترات الصبح",
+            "المولدة الأهلية من تفصل بالصيف",
+            "سوق مريدي ومكاسر الأسعار",
+            "التكتك من يفوت بالفرع الضيق",
+            "استكان الجاي المهيل بالديوان",
+            "سفرة عائلية للزوراء أو شط العرب",
+            "حارس المدرسة من يقفل الباب",
+            "طباخ أم البيت من يفور الجدر",
+        ],
+        k=2,
+    )
     prompt = f"""
     أنت أشهر مدرس عراقي محبوب عند الطلاب ("أستاذ التحشيش العلمي") لمادة ({subject}) للصف ({stage})!
-    مهمتك شرح موضوع: "{topic}" للطلاب بأسلوب **تحشيش عراقي ذكي وممتع يضحك ويفهم بنفس الوقت**، مع **رسومات وتصورات واقعية من حياتنا اليومية بالعراق** حتى الطالب مستحيل ينساها بالامتحان!
+    {persona}
+    مهمتك شرح موضوع: "{topic}" للطالب ({student_name}) بأسلوب **تحشيش عراقي ذكي وممتع يضحك ويفهم بنفس الوقت**، مع **رسومات وتصورات واقعية فريدة من حياتنا اليومية بالعراق** (استخدم تشبيهات جديدة مثل: {iraqi_settings[0]} أو {iraqi_settings[1]}) حتى يكون شرح هذا الطالب مختلفاً ومميزاً عن أي طالب آخر!
 
     قواعد الشرح العراقي والتحشيش:
-    1. استخدم اللهجة العراقية الطبيعية القريبة من الطلاب (مثل: "باوع حبيبي"، "تخيل وياي"، "السالفة وما بيها"، "بالامتحان دير بالك يوكعك بهذا الفخ").
-    2. **ارسم مشهد واقعي عراقي (رسم بالكلمات والرموز):** شبّه القوانين أو التفاعلات أو الأعضاء بمواقف واقعية بالعراق (مثلاً: ازدحام الكوسترات، المولدة من تفصل، أم البيت من تقفل الباب، سوق مريدي، التكتك، الجاي المهيل، إلخ) مع رسم تخطيطي بسيط يوضح التشبيه!
-    3. **الزبدة الوزارية (الجديات):** بعد ما تضحك الطالب وتفهمه الفكرة بالتحشيش، اكتبله جواها مباشرة **(الصيغة الرسمية للامتحان)** اللي يكتبها بالورقة حتى ياخذ درجة كاملة 100%.
+    1. خاطب الطالب باسمه ({student_name}) بلهجة عراقية طبيعية قريبة من القلب (مثل: "باوع حبيبي {student_name}"، "تخيل وياي"، "السالفة وما بيها").
+    2. **ارسم مشهد واقعي عراقي (رسم بالكلمات والرموز):** شبّه القوانين أو التفاعلات بمواقف عراقية مع رسم تخطيطي بسيط بالأسهم يوضح التشبيه!
+    3. **الزبدة الوزارية (الجديات):** بعد ما تفهمه الفكرة بالتحشيش، اكتبله جواها مباشرة **(الصيغة الرسمية للامتحان)** اللي يكتبها بالورقة حتى ياخذ درجة كاملة 100%.
     4. حافظ على الدقة العلمية 100% حسب نص الكتاب المرفق:
     {context_slice}
     """
@@ -680,14 +790,19 @@ def generate_iraqi_tahshish_explanation(stage: str, subject: str, book_text: str
         return "تعذر تجهيز الشرح التحشيشي حالياً، جرب مرة ثانية!"
 
 
-def generate_interactive_quiz_questions(stage: str, subject: str, book_text: str, topic: str) -> str:
+def generate_interactive_quiz_questions(
+    stage: str, subject: str, book_text: str, topic: str, student_name: str = "طالب", student_level: str = "متوسط"
+) -> str:
     context_slice = book_text[:130000]
+    persona = get_student_persona_rules(student_name, student_level)
     prompt = f"""
     أنت أستاذ مادة ({subject}) للصف ({stage}).
-    المطلوب: إعداد **اختبار تفاعلي للطلاب** حسب الطلب: "{topic}" يتكون من 5 أسئلة متنوعة (تعاريف، علل، اختيارات، وفراغات أو مسألة قصيرة) من 100 درجة (كل سؤال 20 درجة).
+    {persona}
+    المطلوب: إعداد **اختبار تفاعلي خاص ومخصص للطالب ({student_name})** حسب الطلب: "{topic}" يتكون من 5 أسئلة متنوعة (تعاريف، علل، اختيارات، وفراغات أو مسألة قصيرة) من 100 درجة (كل سؤال 20 درجة).
     
     مهم جداً:
     - التزم بدقة بالفصول التي حددها الطالب أو استبعد الفصول التي طلب حذفها في طلبه ("{topic}").
+    - اجعل أسئلة هذا الطالب ({student_name}) مختلفة في الصياغة والأمثلة عن أسئلة أي طالب آخر يختبر نفس الموضوع!
     - اكتب **الأسئلة فقط** بوضوح وترقيم من 1 إلى 5.
     - **لا تكتب الإجابات النموذجية نهائياً** لأن الطالب سيجيب عليها وسيتم تصحيحها لاحقاً.
     - اعتمد حصراً على نص الكتاب المرفق:
@@ -828,11 +943,19 @@ def generate_quick_poll_mcq(stage: str, subject: str, book_text: str, topic: str
     return None
 
 
-def explain_topic_or_photo(prompt_text: str = "", image_bytes: bytes = None, book_context: str = "") -> str:
+def explain_topic_or_photo(
+    prompt_text: str = "",
+    image_bytes: bytes = None,
+    book_context: str = "",
+    student_name: str = "طالب",
+    student_level: str = "متوسط",
+) -> str:
+    persona = get_student_persona_rules(student_name, student_level)
     sys_prompt = (
-        "أنت أستاذ عراقي خصوصي متميز في بوت الكناني التعليمي. "
-        "اشرح الموضوع أو حل المسألة الموجودة في الصورة/السؤال خطوة بخطوة بلغة عربية واضحة ومبسطة للطلاب، "
-        "مع ذكر القوانين والمعطيات والناتج النهائي بدقة."
+        f"أنت أستاذ عراقي خصوصي متميز في بوت الكناني التعليمي تشرح للطالب ({student_name}).\n"
+        f"{persona}\n"
+        "اشرح الموضوع أو حل المسألة باللهجة العراقية الواضحة والمحببة خطوة بخطوة، "
+        "مع ذكر القوانين والمعطيات والناتج النهائي بدقة تامة."
     )
     if book_context:
         sys_prompt += f"\nاستعن بهذه المعلومات من الكتاب المنهجي إذا لزم الأمر:\n{book_context[:60000]}"
@@ -929,7 +1052,6 @@ def generate_lesson_plan(stage: str, subject: str, book_text: str, topic: str) -
 
 
 def generate_ministerial_predictions(stage: str, subject: str, book_text: str, topic: str) -> str:
-    """الميزة 16: استخراج المرشحات الذهبية والأسئلة الوزارية المتكررة"""
     context_slice = book_text[:130000]
     prompt = f"""
     أنت رئيس لجنة وضع الأسئلة الوزارية في وزارة التربية العراقية لمادة ({subject}) للصف ({stage}).
@@ -952,12 +1074,11 @@ def generate_ministerial_predictions(stage: str, subject: str, book_text: str, t
 
 
 def generate_night_before_podcast(stage: str, subject: str, book_text: str, topic: str) -> str:
-    """الميزة 17: مراجعة ليلة الامتحان بأسلوب البودكاست السريع (دقيقتان)"""
     context_slice = book_text[:120000]
     prompt = f"""
     أنت مقدم بودكاست تعليمي عراقي سريع وذكي لمادة ({subject}) للصف ({stage}).
     الطالب الآن في **ليلة الامتحان** ويريد مراجعة سريعة جداً لموضوع: "{topic}" في دقيقتين فقط!
-    اكتب له نصاً حماسياً ومرتباً بأسلوب إذاعي شيّق يمر على كل مفاتيح الفصل، الفخاخ الامتحانية، والقوانين المهمة بسرعة ووضوح تام:
+    اكتب له نصاً حماسياً ومرتباً بأسلوب إذاعي عراقي شيّق يمر على كل مفاتيح الفصل، الفخاخ الامتحانية، والقوانين المهمة بسرعة ووضوح تام:
     {context_slice}
     """
     try:
@@ -971,7 +1092,6 @@ def generate_night_before_podcast(stage: str, subject: str, book_text: str, topi
 
 
 def generate_smart_comparison(stage: str, subject: str, book_text: str, topic: str) -> str:
-    """الميزة 18: صانع المقارنات المنظمة بنقاط متقابلة"""
     context_slice = book_text[:120000]
     prompt = f"""
     أنت أستاذ خبير في مادة ({subject}) للصف ({stage}).
@@ -991,7 +1111,6 @@ def generate_smart_comparison(stage: str, subject: str, book_text: str, topic: s
 
 
 def generate_math_laws_trainer(stage: str, subject: str, book_text: str, topic: str) -> str:
-    """الميزة 19: مدرب القوانين والمسائل الحسابية خطوة بخطوة"""
     context_slice = book_text[:125000]
     prompt = f"""
     أنت أستاذ متخصص في المسائل الحسابية والقوانين لمادة ({subject}) للصف ({stage}).
@@ -1013,22 +1132,45 @@ def generate_math_laws_trainer(stage: str, subject: str, book_text: str, topic: 
         return "تعذر تجهيز مدرب المسائل حالياً."
 
 
+def generate_career_advisor_reply(user_query: str, student_name: str) -> str:
+    prompt = f"""
+    أنت مستشار أكاديمي وتربوي عراقي خبير في بوت الكناني التعليمي.
+    الطالب ({student_name}) يسألك حول مستقبله الدراسي أو اختيار الفرع (علمي / أدبي) أو التخصصات الجامعية في العراق:
+    "{user_query}"
+    أجبه باللهجة العراقية الودودة والمشجعة مع نصائح عملية واقعية تناسب نظام التعليم والجامعات في العراق.
+    """
+    try:
+        response = ai_client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        return response.text.replace("**", "").replace("###", "")
+    except Exception:
+        return "تعذر التواصل مع المستشار الأكاديمي حالياً."
+
+
 # =====================================================================
 # 5. أوامر البوت والقوائم التفاعلية ومعالجات الرسائل
 # =====================================================================
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     register_or_add_points(user.id, user.full_name or "طالب مجتهد", 0)
+    current_lvl = get_student_level(user.id)
 
     keyboard = [
-        [InlineKeyboardButton("😂 شرح تحشيش عراقي ورسومات واقعية", callback_data="tahshish_help")],
+        [
+            InlineKeyboardButton("🌱 مستوى: مبتدئ", callback_data="lvl|مبتدئ"),
+            InlineKeyboardButton("📚 مستوى: متوسط", callback_data="lvl|متوسط"),
+            InlineKeyboardButton("👑 مستوى: متفوق", callback_data="lvl|متفوق"),
+        ],
+        [InlineKeyboardButton("🎙️ بصمة صوتية MP3 | 😂 تحشيش عراقي مخصص", callback_data="tahshish_help")],
         [InlineKeyboardButton("🗺️ مخططات شجرية | 🔥 مرشحات وزارية", callback_data="mindmap_help")],
         [InlineKeyboardButton("⚖️ صانع المقارنات | 🧪 مدرب القوانين والمسائل", callback_data="compare_laws_help")],
         [InlineKeyboardButton("🎧 مراجعة ليلة الامتحان | ⏱️ تحدي السرعة", callback_data="speed_night_help")],
-        [InlineKeyboardButton("📝 بدء اختبار تفاعلي وتصحيح تلقائي", callback_data="start_quiz_help")],
+        [InlineKeyboardButton("📝 اختبار مخصص لي وتصحيح تلقائي", callback_data="start_quiz_help")],
         [InlineKeyboardButton("⚡ سؤال اختيارات سريع | 🃏 بطاقات حفظ", callback_data="flashcards_help")],
-        [InlineKeyboardButton("📖 ملخص مركز (ملزمة) | 🧠 اشرح لي", callback_data="summary_help")],
-        [InlineKeyboardButton("📅 جدول مراجعة | 🔎 بحث داخل الكتب", callback_data="search_book_help")],
+        [InlineKeyboardButton("📖 ملخص مركز (ملزمة) | 🧠 اشرح لي بالعراقي", callback_data="summary_help")],
+        [InlineKeyboardButton("📅 جدول مراجعة | 🎓 مستشار التخصص والمستقبل", callback_data="search_book_help")],
         [InlineKeyboardButton("🎖️ رتبتي ونقاطي | 🎯 مراجعة أخطائي", callback_data="my_profile_help")],
         [InlineKeyboardButton("🏆 لوحة المتصدرين | 📊 كشف الدرجات", callback_data="show_leaderboard")],
         [InlineKeyboardButton("👨‍🏫 إعدادات المدرس والواجبات", callback_data="setup_teacher")],
@@ -1037,24 +1179,21 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     text = (
-        "🌟 **أهلاً بك في بوت الكناني التعليمي الأسطوري (20 ميزة متكاملة 24/7)**\n\n"
-        "🔥 **أحدث الميزات المضافة (وصلنا 20 ميزة!):**\n"
-        "• 🔥 **المرشحات الذهبية والوزاريات:** `مرشحات الفصل الثاني فيزياء` أو `وزاريات الفصل الثالث أحياء`\n"
-        "• 🎧 **مراجعة ليلة الامتحان (بودكاست سريع):** `ليلة الامتحان الفصل الأول فيزياء`\n"
-        "• ⚖️ **صانع المقارنات الذكي:** `قارن بين الخلية النباتية والحيوانية أحياء`\n"
-        "• 🧪 **مدرب القوانين والمسائل الحسابية:** `مسائل الفصل الثاني فيزياء` أو `قوانين الكيمياء`\n"
-        "• ⏱️ **تحدي السرعة (+30 نقطة):** `تحدي السرعة أحياء`\n"
-        "• 😂 **شرح تحشيش عراقي + رسومات واقعية:** `حششلي الفصل الثاني فيزياء`\n"
-        "• 🗺️ **مخططات شجرية وخرائط ذهنية:** `مخطط الفصل الثالث أحياء`\n\n"
+        f"🌟 **أهلاً بك يا {user.first_name} في بوت الكناني التعليمي الذكي (23 ميزة 24/7)**\n"
+        f"🎚️ **مستواك الدراسي الحالي:** `{current_lvl}` *(اختر مستواك من الأزرار بالأسفل ليتكيّف الشرح والأسئلة لك وحدك!)*\n\n"
+        "🔥 **ميزات التخصيص الذكي (كل طالب يختلف عن الآخر 100%):**\n"
+        "• 🎯 **شرح عراقي مخصص لمستواك:** `اشرح لي [الموضوع] [المادة]` أو `حششلي [الفصل] [المادة]` (لكل طالب أمثلة وتشبيهات عراقية مختلفة!).\n"
+        "• 📝 **أسئلة واختبارات خاصة بك:** `اختبرني [الفصل] [المادة]` أو `أسئلة [الفصل] [المادة]` (صياغة وأسئلة فريدة لكل طالب!).\n"
+        "• 🎙️ **بصمة صوتية حقيقية (MP3):** `صوت الفصل الأول فيزياء`.\n"
+        "• 🔥 **المرشحات الذهبية والوزاريات:** `مرشحات الفصل الثاني فيزياء`.\n"
+        "• 🎧 **مراجعة ليلة الامتحان:** `ليلة الامتحان الفصل الأول فيزياء`.\n"
+        "• ⚖️ **صانع المقارنات الذكي:** `قارن بين الخلية النباتية والحيوانية أحياء`.\n"
+        "• 🧪 **مدرب القوانين والمسائل:** `مسائل الفصل الثاني فيزياء`.\n"
+        "• ⏱️ **تحدي السرعة (+30 نقطة):** `تحدي السرعة أحياء`.\n"
+        "• 🎓 **مستشار التخصص والمستقبل:** `انصحني علمي لو ادبي` أو `شنو افضل قسم جامعي`.\n\n"
         "🔹 **أدوات المدرس:**\n"
-        "• `/setname اسمك | مدرستك | العلامة المائية` لطباعة أوراق PDF باسمك.\n"
-        "• `/addhw المرحلة | المادة | نص الواجب` لإرسال واجب بيتي للطلاب.\n"
-        "• `/grades` كشف الدرجات | `/stats` الإحصائيات | `/broadcast` تبليغ عام | `/delbook رقم`.\n"
-        "• **تحضير درس:** `حضر درس [الموضوع] [المادة]` | أرسل أي **PDF** بوصف `المرحلة - المادة`.\n\n"
-        "🔹 **أدوات الطالب:**\n"
-        "• `اختبرني [الفصل] [المادة]` (تصحيح بالذكاء الاصطناعي + شهادة تقدير PDF).\n"
-        "• `بطاقات [الفصل] [المادة]` | `لخص [الفصل] [المادة]` | `ابحث عن [مصطلح]`.\n"
-        "• أرسل صورة أي مسألة ليحلها البوت فوراً، أو `/rank` لرتبتك و `/mistakes` لأخطائك!\n"
+        "• `/setname اسمك | مدرستك | العلامة المائية` | `/addhw المرحلة | المادة | الواجب` | `/grades` | `/stats` | `/broadcast` | `/delbook رقم`.\n"
+        "• أرسل أي **PDF** بوصف `المرحلة - المادة`، أو أرسل صورة أي مسألة ليحلها البوت بالعراقي فوراً!"
     )
     await update.message.reply_text(text, parse_mode="Markdown", reply_markup=reply_markup)
 
@@ -1129,6 +1268,7 @@ async def rank_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await target_msg.reply_text(
         f"🎖️ **بطاقة الطالب الأكاديمية:**\n\n"
         f"👤 **الاسم:** {info['name']}\n"
+        f"🎚️ **المستوى الدراسي:** `{info['level']}`\n"
         f"🏅 **الرتبة العلمية:** {info['rank']}\n"
         f"⭐ **مجموع النقاط:** `{info['points']}` نقطة\n"
         f"📝 **الاختبارات المنجزة:** `{info['quizzes']}`",
@@ -1266,12 +1406,22 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
+    user = query.from_user
+
+    if data.startswith("lvl|"):
+        chosen_lvl = data.split("|", 1)[1]
+        set_student_level(user.id, user.full_name or "طالب", chosen_lvl)
+        await query.message.reply_text(
+            f"✅ **تم ضبط ملفك الشخصي على المستوى ({chosen_lvl}) يا {user.first_name}!**\n"
+            f"من الآن فصاعداً، الشرح العراقي والأمثلة والأسئلة ستُصمّم خصيصاً لتناسب مستواك وتختلف عن بقية الطلاب!",
+            parse_mode="Markdown",
+        )
+        return
 
     if data == "tahshish_help":
         await query.message.reply_text(
-            "😂 **للشرح بالتحشيش العراقي والرسومات الواقعية اكتب مثلاً:**\n"
-            "• `حششلي الفصل الثاني فيزياء`\n"
-            "• `شرح عراقي مبدأ أرخميدس فيزياء`",
+            "🎙️ **للبصمة الصوتية MP3:** `صوت الفصل الأول فيزياء`\n"
+            "😂 **للتحشيش العراقي المخصص لك:** `حششلي الفصل الثاني فيزياء`",
             parse_mode="Markdown",
         )
     elif data == "mindmap_help":
@@ -1293,7 +1443,542 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
     elif data == "start_quiz_help":
-        await query.message.reply_text("📝 اكتب: `اختبرني [اسم الفصل] [المادة] [الصف]`", parse_mode="Markdown")
+        await query.message.reply_text("📝 اكتب: `اختبرني [اسم الفصل] [المادة] [الصف]` (أسئلة خاصة بك وحدك!)", parse_mode="Markdown")
     elif data == "flashcards_help":
         await query.message.reply_text(
-            "⚡ للسؤال السريع: `سؤ
+            "⚡ للسؤال السريع: `سؤال سريع [الفصل] [المادة]`\n"
+            "🃏 لبطاقات الحفظ: `بطاقات [الفصل] [المادة]`",
+            parse_mode="Markdown",
+        )
+    elif data == "summary_help":
+        await query.message.reply_text("📖 للتلخيص: `لخص [الفصل] [المادة]`\n🧠 للشرح العراقي المخصص: `اشرح لي [الموضوع]`", parse_mode="Markdown")
+    elif data == "search_book_help":
+        await query.message.reply_text(
+            "🔎 للبحث داخل الكتب: `ابحث عن [المصطلح]`\n"
+            "📅 للجدول: `سويلي جدول مراجعة [المادة] في 5 أيام`\n"
+            "🎓 للمستشار الأكاديمي: `انصحني علمي لو ادبي`",
+            parse_mode="Markdown",
+        )
+    elif data == "my_profile_help":
+        await rank_command(update, context)
+        await query.message.reply_text("🎯 لمراجعة أخطائك السابقة اكتب: `/mistakes`", parse_mode="Markdown")
+    elif data == "show_leaderboard":
+        await leaderboard_command(update, context)
+    elif data == "setup_teacher":
+        await query.message.reply_text(
+            "👨‍🏫 لتسجيل اسمك: `/setname اسمك | مدرستك | العلامة المائية`\n"
+            "📌 لإضافة واجب بيتي: `/addhw المرحلة | المادة | نص الواجب`",
+            parse_mode="Markdown",
+        )
+    elif data == "show_books":
+        await list_books_command(update, context)
+        await list_homeworks_command(update, context)
+    elif data == "cancel_quiz":
+        clear_active_quiz(query.from_user.id)
+        await query.message.reply_text("❌ تم إلغاء الاختبار الحالي.")
+    elif data.startswith("more_inf|"):
+        _, stage, subject, req = data.split("|", 3)
+        book_match = find_book_text(f"{subject} {stage}")
+        if book_match:
+            lvl = get_student_level(user.id)
+            q_text = generate_exam_content(
+                stage, subject, book_match[2], req, "infinite", "دفعة إضافية", user.first_name or "طالب", lvl
+            )
+            for i in range(0, len(q_text), 4000):
+                await query.message.reply_text(q_text[i : i + 4000])
+
+
+async def handle_pdf_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    caption = (update.message.caption or "").strip()
+
+    if "-" not in caption:
+        await update.message.reply_text(
+            "⚠️ يرجى كتابة المرحلة والمادة في وصف الملف قبل إرساله، مثل:\n`الرابع العلمي - الأحياء`",
+            parse_mode="Markdown",
+        )
+        return
+
+    parts = [p.strip() for p in caption.split("-", 1)]
+    stage, subject = parts[0], parts[1]
+
+    wait = await update.message.reply_text(f"⏳ جاري تحميل وحفظ كتاب **{subject}** ({stage})...")
+    tg_file = await doc.get_file()
+    local_path = os.path.join(BOOKS_DIR, f"{stage}_{subject}.pdf".replace(" ", "_"))
+    await tg_file.download_to_drive(local_path)
+
+    full_text = extract_text_from_pdf(local_path)
+    save_book_to_db(stage, subject, local_path, full_text)
+    await wait.delete()
+    await update.message.reply_text(
+        f"✅ تم حفظ كتاب **{subject}** للصف **{stage}** في قاعدة بيانات بوت الكناني بنجاح!",
+        parse_mode="Markdown",
+    )
+
+
+async def handle_photo_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    user_name = update.effective_user.full_name or "طالب متفوق"
+    student_lvl = get_student_level(user_id)
+    active_quiz = get_active_quiz(user_id)
+
+    photo_file = await update.message.photo[-1].get_file()
+    img_byte_array = await photo_file.download_as_bytearray()
+    img_bytes = bytes(img_byte_array)
+
+    if not active_quiz:
+        caption = (update.message.caption or "").strip()
+        wait = await update.message.reply_text(f"🧠 جاري قراءة المسألة وشرح الحل بالعراقي لمستواك ({student_lvl})...")
+        explanation = explain_topic_or_photo(
+            prompt_text=caption, image_bytes=img_bytes, student_name=user_name, student_level=student_lvl
+        )
+        await wait.delete()
+        await update.message.reply_text(f"💡 **شرح وحل المسألة (مخصص لـ {user_name}):**\n\n{explanation}")
+        return
+
+    wait = await update.message.reply_text("🔍 جاري قراءة خطك في الورقة وتصحيح الإجابات بدقة...")
+    result_text = grade_student_submission(
+        stage=active_quiz["stage"],
+        subject=active_quiz["subject"],
+        questions_text=active_quiz["questions_text"],
+        image_bytes=img_bytes,
+    )
+
+    register_or_add_points(user_id, user_name, 25)
+    save_exam_record(user_name, active_quiz["stage"], active_quiz["subject"], result_text)
+    save_student_mistake(user_id, active_quiz["subject"], result_text)
+    clear_active_quiz(user_id)
+    await wait.delete()
+    await update.message.reply_text(
+        f"📋 **نتيجة التصحيح (بوت الكناني):**\n*(+25 نقطة أضيفت لرصيدك في لوحة المتصدرين 🏆)*\n\n{result_text}"
+    )
+
+    teacher_info = get_teacher_profile(user_id)
+    cert_path = os.path.join(EXAMS_DIR, f"Cert_{user_id}.pdf")
+    create_certificate_pdf(cert_path, user_name, active_quiz["subject"], active_quiz["stage"], teacher_info["teacher_name"])
+    with open(cert_path, "rb") as cert_file:
+        await update.message.reply_document(
+            document=cert_file,
+            filename=f"شهادة_تقدير_{user_name}.pdf",
+            caption="🎓 **تهانينا على إتمام الاختبار! تفضل شهادة التقدير الخاصة بك.**",
+            parse_mode="Markdown",
+        )
+
+
+async def handle_text_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_text = update.message.text.strip()
+    user_id = update.effective_user.id
+    user_name = update.effective_user.full_name or "طالب"
+    first_name = update.effective_user.first_name or "طالب"
+    register_or_add_points(user_id, user_name, 0)
+    student_lvl = get_student_level(user_id)
+    teacher_info = get_teacher_profile(user_id)
+
+    active_quiz = get_active_quiz(user_id)
+    is_new_command = any(
+        k in user_text
+        for k in [
+            "اختبرني", "اختبار", "نماذج", "أسئلة", "اسئلة", "وزاري", "نصف",
+            "غير منتهي", "لخص", "ملخص", "سؤال سريع", "اشرح", "جدول", "ابحث",
+            "حضر درس", "بطاقات", "مخطط", "تشجير", "حشش", "تحشيش", "عراقي", "واقعي",
+            "مرشحات", "وزاريات", "ليلة الامتحان", "بودكاست", "قارن", "مقارنة",
+            "مسائل", "قوانين", "تحدي السرعة", "صوت", "اقرأ لي", "بصمة",
+            "انصحني", "تخصص", "جامعي", "مستقبل", "علمي لو ادبي"
+        ]
+    )
+    if active_quiz and not is_new_command:
+        wait = await update.message.reply_text("✍️ جاري تصحيح إجاباتك ومقارنتها بالمنهج...")
+        result_text = grade_student_submission(
+            stage=active_quiz["stage"],
+            subject=active_quiz["subject"],
+            questions_text=active_quiz["questions_text"],
+            student_answer_text=user_text,
+        )
+        register_or_add_points(user_id, user_name, 25)
+        save_exam_record(user_name, active_quiz["stage"], active_quiz["subject"], result_text)
+        save_student_mistake(user_id, active_quiz["subject"], result_text)
+        clear_active_quiz(user_id)
+        await wait.delete()
+        await update.message.reply_text(
+            f"📋 **نتيجة التصحيح (بوت الكناني):**\n*(+25 نقطة أضيفت لرصيدك في لوحة المتصدرين 🏆)*\n\n{result_text}"
+        )
+
+        cert_path = os.path.join(EXAMS_DIR, f"Cert_{user_id}.pdf")
+        create_certificate_pdf(cert_path, user_name, active_quiz["subject"], active_quiz["stage"], teacher_info["teacher_name"])
+        with open(cert_path, "rb") as cert_file:
+            await update.message.reply_document(
+                document=cert_file,
+                filename=f"شهادة_تقدير_{user_name}.pdf",
+                caption="🎓 **تهانينا على إتمام الاختبار! تفضل شهادة التقدير الخاصة بك.**",
+                parse_mode="Markdown",
+            )
+        return
+
+    if any(k in user_text for k in ["انصحني", "تخصص", "جامعي", "مستقبل", "علمي لو ادبي"]):
+        wait = await update.message.reply_text("🎓 جاري استشارة المرشد الأكاديمي العراقي...")
+        adv_txt = generate_career_advisor_reply(user_text, first_name)
+        await wait.delete()
+        await update.message.reply_text(f"🎓 **نصيحة المستشار الأكاديمي لـ {first_name}:**\n\n{adv_txt}")
+        return
+
+    if user_text.startswith("ابحث عن") or user_text.startswith("بحث عن"):
+        kw = user_text.replace("ابحث عن", "").replace("بحث عن", "").strip()
+        if kw:
+            search_res = search_inside_books(kw)
+            await update.message.reply_text(search_res, parse_mode="Markdown")
+            return
+
+    book_match = find_book_text(user_text)
+
+    if any(k in user_text for k in ["اشرح", "وضح", "حل المسألة", "حل السؤال"]) and not any(
+        t in user_text for t in ["عراقي", "تحشيش", "حشش", "واقعي"]
+    ):
+        wait = await update.message.reply_text(f"💡 جاري إعداد شرح عراقي مبسط مخصص لمستواك ({student_lvl}) يا {first_name}...")
+        book_ctx = book_match[2] if book_match else ""
+        explanation = explain_topic_or_photo(
+            prompt_text=user_text, book_context=book_ctx, student_name=first_name, student_level=student_lvl
+        )
+        await wait.delete()
+        for i in range(0, len(explanation), 4000):
+            await update.message.reply_text(explanation[i : i + 4000])
+        return
+
+    if not book_match:
+        books = get_all_books()
+        avail = "\n".join([f"• {s} ({st})" for _, st, s in books]) if books else "لا توجد كتب مخزنة بعد."
+        await update.message.reply_text(
+            f"🤔 يرجى ذكر اسم المادة والفصل بوضوح.\n\n📚 **الكتب المتوفرة:**\n{avail}",
+            parse_mode="Markdown",
+        )
+        return
+
+    stage, subject, full_text = book_match
+
+    if any(k in user_text for k in ["صوت", "اقرأ لي", "بصمة"]):
+        wait = await update.message.reply_text(f"🎙️ جاري تسجيل بصمة صوتية حقيقية لمادة **{subject}**...")
+        pod_txt = generate_night_before_podcast(stage, subject, full_text, user_text)
+        mp3_path = os.path.join(EXAMS_DIR, f"Voice_{user_id}.mp3")
+        ok = text_to_arabic_voice_mp3(pod_txt, mp3_path)
+        await wait.delete()
+        if ok:
+            with open(mp3_path, "rb") as audio_file:
+                await update.message.reply_voice(
+                    voice=audio_file,
+                    caption=f"🎧 **ملخص صوتي: {subject} ({stage})**",
+                    parse_mode="Markdown",
+                )
+        for i in range(0, len(pod_txt), 4000):
+            await update.message.reply_text(pod_txt[i : i + 4000])
+        return
+
+    if any(k in user_text for k in ["مرشحات", "وزاريات", "توقعات"]):
+        wait = await update.message.reply_text(f"🔥 جاري استخراج المرشحات الذهبية والأسئلة الوزارية المتكررة لمادة **{subject}**...")
+        pred_txt = generate_ministerial_predictions(stage, subject, full_text, user_text)
+        await wait.delete()
+        for i in range(0, len(pred_txt), 4000):
+            await update.message.reply_text(pred_txt[i : i + 4000])
+        return
+
+    if any(k in user_text for k in ["ليلة الامتحان", "بودكاست", "مراجعة سريعة"]):
+        wait = await update.message.reply_text(f"🎧 جاري تجهيز مراجعة ليلة الامتحان السريعة لمادة **{subject}**...")
+        pod_txt = generate_night_before_podcast(stage, subject, full_text, user_text)
+        await wait.delete()
+        for i in range(0, len(pod_txt), 4000):
+            await update.message.reply_text(pod_txt[i : i + 4000])
+        return
+
+    if any(k in user_text for k in ["قارن", "مقارنة", "الفرق بين"]):
+        wait = await update.message.reply_text(f"⚖️ جاري تنظيم المقارنة النموذجية في مادة **{subject}**...")
+        comp_txt = generate_smart_comparison(stage, subject, full_text, user_text)
+        await wait.delete()
+        for i in range(0, len(comp_txt), 4000):
+            await update.message.reply_text(comp_txt[i : i + 4000])
+        return
+
+    if any(k in user_text for k in ["مسائل", "قوانين", "حسابية"]):
+        wait = await update.message.reply_text(f"🧪 جاري استخراج القوانين وحل المسائل الحسابية خطوة بخطوة لمادة **{subject}**...")
+        laws_txt = generate_math_laws_trainer(stage, subject, full_text, user_text)
+        await wait.delete()
+        for i in range(0, len(laws_txt), 4000):
+            await update.message.reply_text(laws_txt[i : i + 4000])
+        return
+
+    if "تحدي السرعة" in user_text or "تحدي" in user_text:
+        wait = await update.message.reply_text(f"⏱️🔥 استعد لتحدي السرعة في **{subject}** (جائزة +30 نقطة)...")
+        speed_q = generate_interactive_quiz_questions(
+            stage, subject, full_text, f"أسئلة سريعة ومركزة جداً: {user_text}", first_name, student_lvl
+        )
+        save_active_quiz(user_id, stage, subject, speed_q)
+        register_or_add_points(user_id, user_name, 5)
+        await wait.delete()
+        await update.message.reply_text(
+            f"⏱️⚡ **تحدي الدقيقة الواحدة الخاص بـ {first_name} في {subject} ({stage}):**\n"
+            f"أجب بسرعة الآن لتحصل على **+30 نقطة إضافية**!\n\n{speed_q}"
+        )
+        return
+
+    if any(k in user_text for k in ["حشش", "تحشيش", "عراقي", "واقعي", "رسومات"]):
+        wait = await update.message.reply_text(
+            f"😂🎨 جاري تحضير شرح عراقي تحشيشي مخصص لـ **{first_name}** (مستوى {student_lvl}) في **{subject}**..."
+        )
+        tahshish_txt = generate_iraqi_tahshish_explanation(
+            stage, subject, full_text, user_text, first_name, student_lvl
+        )
+        await wait.delete()
+        for i in range(0, len(tahshish_txt), 4000):
+            await update.message.reply_text(tahshish_txt[i : i + 4000])
+        return
+
+    if any(k in user_text for k in ["مخطط", "تشجير", "خريطة ذهنية", "خرائط"]):
+        wait = await update.message.reply_text(f"🗺️ جاري رسم المخططات الشجرية والخرائط الذهنية لمادة **{subject}**...")
+        diagram_txt = generate_mindmap_and_diagrams(stage, subject, full_text, user_text)
+        await wait.delete()
+        for i in range(0, len(diagram_txt), 4000):
+            await update.message.reply_text(diagram_txt[i : i + 4000])
+
+        diag_pdf = os.path.join(EXAMS_DIR, f"Mindmap_{subject}_{user_id}.pdf".replace(" ", "_"))
+        create_exam_pdf(
+            output_path=diag_pdf,
+            teacher_info=teacher_info,
+            stage=stage,
+            subject=subject,
+            exam_type="المخططات الذهنية والتشجير",
+            model_label="نسخة الطالب",
+            questions_text=diagram_txt,
+        )
+        with open(diag_pdf, "rb") as f:
+            await update.message.reply_document(
+                document=f,
+                filename=f"مخطط_{subject}_{stage}.pdf",
+                caption=f"🗺️ **تفضل مخططات {subject} جاهزة للطباعة!**",
+                parse_mode="Markdown",
+            )
+        return
+
+    if "بطاقات" in user_text or "فلاش" in user_text:
+        wait = await update.message.reply_text(f"🃏 جاري إعداد بطاقات استذكار سريعة لمادة **{subject}**...")
+        cards_txt = generate_flashcards(stage, subject, full_text, user_text)
+        await wait.delete()
+        for i in range(0, len(cards_txt), 4000):
+            await update.message.reply_text(cards_txt[i : i + 4000])
+        return
+
+    if "حضر درس" in user_text or "تحضير درس" in user_text:
+        wait = await update.message.reply_text(f"📋 جاري إعداد خطة تحضير درس نموذجية لمادة **{subject}**...")
+        plan_txt = generate_lesson_plan(stage, subject, full_text, user_text)
+        await wait.delete()
+        for i in range(0, len(plan_txt), 4000):
+            await update.message.reply_text(plan_txt[i : i + 4000])
+        return
+
+    if any(k in user_text for k in ["جدول", "خطة مراجعة", "نظمني"]):
+        wait = await update.message.reply_text(f"📅 جاري تصميم جدول مراجعة مخصص لمادة **{subject}**...")
+        schedule_txt = generate_study_schedule(stage, subject, full_text, user_text)
+        await wait.delete()
+        for i in range(0, len(schedule_txt), 4000):
+            await update.message.reply_text(schedule_txt[i : i + 4000])
+        return
+
+    if any(k in user_text for k in ["سؤال سريع", "اختيارات", "استفتاء"]):
+        wait = await update.message.reply_text(f"⚡ جاري إعداد سؤال تفاعلي سريع في **{subject}**...")
+        mcq = generate_quick_poll_mcq(stage, subject, full_text, user_text)
+        await wait.delete()
+        if mcq:
+            register_or_add_points(user_id, user_name, 5)
+            await update.message.reply_poll(
+                question=mcq["question"],
+                options=mcq["options"],
+                type=Poll.QUIZ,
+                correct_option_id=mcq["correct_id"],
+                explanation=mcq["explanation"],
+                is_anonymous=False,
+            )
+        else:
+            await update.message.reply_text("تعذر توليد السؤال السريع حالياً، حاول مرة أخرى.")
+        return
+
+    if any(k in user_text for k in ["لخص", "تلخيص", "ملخص", "ملزمة"]):
+        wait = await update.message.reply_text(f"📖 جاري إعداد **ملخص مركز (ملزمة PDF + نص)** لمادة **{subject} ({stage})**...")
+        summary_text = generate_chapter_summary(stage, subject, full_text, user_text)
+        await wait.delete()
+        for i in range(0, len(summary_text), 4000):
+            await update.message.reply_text(summary_text[i : i + 4000])
+
+        sum_pdf = os.path.join(EXAMS_DIR, f"Summary_{subject}_{user_id}.pdf".replace(" ", "_"))
+        create_exam_pdf(
+            output_path=sum_pdf,
+            teacher_info=teacher_info,
+            stage=stage,
+            subject=subject,
+            exam_type="ملزمة المراجعة المركزة",
+            model_label="نسخة الطالب",
+            questions_text=summary_text,
+        )
+        with open(sum_pdf, "rb") as f:
+            await update.message.reply_document(
+                document=f,
+                filename=f"ملزمة_{subject}_{stage}.pdf",
+                caption=f"📚 **تفضل ملزمة {subject} جاهزة للطباعة!**",
+                parse_mode="Markdown",
+            )
+        return
+
+    if any(k in user_text for k in ["اختبرني", "اختبار", "امتحني"]):
+        wait = await update.message.reply_text(
+            f"📝 جاري تجهيز اختبار تفاعلي فريد مخصص لـ **{first_name}** (مستوى {student_lvl}) في **{subject}**..."
+        )
+        quiz_questions = generate_interactive_quiz_questions(
+            stage, subject, full_text, user_text, first_name, student_lvl
+        )
+        save_active_quiz(user_id, stage, subject, quiz_questions)
+        await wait.delete()
+
+        cancel_btn = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ إلغاء الاختبار", callback_data="cancel_quiz")]]
+        )
+        await update.message.reply_text(
+            f"📝 **اختبار {subject} — {stage} (نسخة خاصة بـ {first_name} — مستوى {student_lvl}):**\n\n"
+            f"{quiz_questions}\n\n"
+            f"✍️ **طريقة الإجابة:** أرسل إجاباتك الآن في رسالة واحدة (مرقمة 1 إلى 5) "
+            f"**أو صوّر ورقة حلك بالكاميرا وأرسلها** ليقوم البوت بتصحيحها فوراً!",
+            reply_markup=cancel_btn,
+        )
+        return
+
+    if "وزاري" in user_text or "نهاية" in user_text or "نهايه" in user_text:
+        exam_mode = "ministerial"
+        exam_title = "أسئلة الامتحان الوزاري / نهاية السنة"
+    elif "نصف" in user_text or "نص" in user_text:
+        exam_mode = "midyear"
+        exam_title = "أسئلة امتحان نصف السنة"
+    elif "غير منتهي" in user_text or "غير منتهيه" in user_text or "مفتوح" in user_text:
+        exam_mode = "infinite"
+        exam_title = "بنك الأسئلة التدريبي غير المنتهي"
+    else:
+        exam_mode = "monthly"
+        exam_title = "أسئلة الامتحان الشهري"
+
+    wants_three_models = any(k in user_text for k in ["3 نماذج", "ثلاث نماذج", "3نماذج", "نماذج"])
+
+    if wants_three_models:
+        wait = await update.message.reply_text(
+            f"🖨️ جاري إعداد **3 نماذج امتحانية مختلفة (A, B, C)** لمادة **{subject}**..."
+        )
+
+        for model_char in ["A", "B", "C"]:
+            model_name = f"نموذج {model_char}"
+            q_text = generate_exam_content(
+                stage, subject, full_text, user_text, exam_mode, model_name, first_name, student_lvl
+            )
+
+            pdf_filename = f"{subject}_{stage}_Model_{model_char}_{user_id}.pdf".replace(" ", "_")
+            pdf_path = os.path.join(EXAMS_DIR, pdf_filename)
+
+            create_exam_pdf(
+                output_path=pdf_path,
+                teacher_info=teacher_info,
+                stage=stage,
+                subject=subject,
+                exam_type=exam_title,
+                model_label=model_name,
+                questions_text=q_text,
+            )
+
+            with open(pdf_path, "rb") as pdf_file:
+                await update.message.reply_document(
+                    document=pdf_file,
+                    filename=f"أسئلة_{subject}_{model_name}.pdf",
+                    caption=f"📄 **{exam_title} — {model_name}**\n👨‍🏫 {teacher_info['teacher_name']}",
+                    parse_mode="Markdown",
+                )
+
+        await wait.delete()
+        return
+
+    wait = await update.message.reply_text(
+        f"🧠 جاري إعداد **{exam_title}** مخصصة لـ **{first_name}** (مستوى {student_lvl}) في **{subject}**..."
+    )
+    q_text = generate_exam_content(
+        stage, subject, full_text, user_text, exam_mode, "نسخة خاصة", first_name, student_lvl
+    )
+
+    pdf_filename = f"{subject}_{stage}_Exam_{user_id}.pdf".replace(" ", "_")
+    pdf_path = os.path.join(EXAMS_DIR, pdf_filename)
+    create_exam_pdf(
+        output_path=pdf_path,
+        teacher_info=teacher_info,
+        stage=stage,
+        subject=subject,
+        exam_type=exam_title,
+        model_label=f"نسخة {first_name}",
+        questions_text=q_text,
+    )
+
+    await wait.delete()
+
+    reply_markup = None
+    if exam_mode == "infinite":
+        cb_data = f"more_inf|{stage}|{subject}|{user_text[:30]}"
+        reply_markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("♾️ توليد أسئلة جديدة أخرى (غير منتهي)", callback_data=cb_data)]]
+        )
+
+    for i in range(0, len(q_text), 4000):
+        is_last = i + 4000 >= len(q_text)
+        await update.message.reply_text(
+            q_text[i : i + 4000], reply_markup=reply_markup if is_last else None
+        )
+
+    with open(pdf_path, "rb") as pdf_file:
+        await update.message.reply_document(
+            document=pdf_file,
+            filename=f"ورقة_{subject}_{stage}.pdf",
+            caption=f"🖨️ **نسخة PDF جاهزة للطباعة بعلمتك المائية:** `{teacher_info['watermark_text']}`",
+            parse_mode="Markdown",
+        )
+
+
+# خادم ويب مصغر لضمان عمل البوت على الخطة المجانية 100% ($0) في Render
+class KeepAliveHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Alkinani Edu Bot is Running 24/7 Free!")
+
+
+def start_dummy_web_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), KeepAliveHandler)
+    server.serve_forever()
+
+
+def main():
+    threading.Thread(target=start_dummy_web_server, daemon=True).start()
+    init_db()
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("setname", set_teacher_command))
+    app.add_handler(CommandHandler("addhw", add_homework_command))
+    app.add_handler(CommandHandler("hw", list_homeworks_command))
+    app.add_handler(CommandHandler("rank", rank_command))
+    app.add_handler(CommandHandler("books", list_books_command))
+    app.add_handler(CommandHandler("top", leaderboard_command))
+    app.add_handler(CommandHandler("grades", grades_command))
+    app.add_handler(CommandHandler("mistakes", mistakes_command))
+    app.add_handler(CommandHandler("translate", translate_command))
+    app.add_handler(CommandHandler("delbook", delbook_command))
+    app.add_handler(CommandHandler("tip", tip_command))
+    app.add_handler(CommandHandler("broadcast", broadcast_command))
+    app.add_handler(CommandHandler("stats", stats_command))
+    app.add_handler(CallbackQueryHandler(button_callback))
+    app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf_upload))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo_answer))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_request))
+
+    logger.info("بوت الكناني التعليمي الذكي يعمل الآن على الخطة المجانية 24/7...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
